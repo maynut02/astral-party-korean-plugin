@@ -36,8 +36,8 @@ function Invoke-InstallerCase([string]$Name, [scriptblock]$Test) {
 function New-Package([string]$Name) {
     $root = Join-Path $testRoot $Name
     foreach ($relative in @(
-        'BepInEx/core/BepInEx.Core.dll', 'BepInEx/core/Il2CppInterop.Runtime.dll',
-        'BepInEx/patchers/runtime-patcher.dll', 'dotnet/host/fxr/fixture.dll',
+        'BepInEx/core/BepInEx.Core.dll', 'BepInEx/core/BepInEx.Unity.IL2CPP.dll', 'BepInEx/core/Il2CppInterop.Runtime.dll',
+        'BepInEx/patchers/runtime-patcher.dll', 'dotnet/coreclr.dll', 'dotnet/host/fxr/fixture.dll',
         'winhttp.dll', 'doorstop_config.ini', '.doorstop_version', 'changelog.txt', 'LICENSE-BepInEx.txt',
         'BepInEx/plugins/AstralPartyKoreanPlugin/AstralPartyKoreanPlugin.dll',
         'BepInEx/plugins/AstralPartyKoreanPlugin/astralkorean_fonts.bundle'
@@ -104,15 +104,24 @@ function Get-Process {
         return [pscustomobject]@{ ProcessName = 'AstralParty_CN' }
     }
 }
+$registryPath = Join-Path $StateRoot 'registry.json'
+$registryEntries = $null
+if ([IO.File]::Exists($registryPath)) { $registryEntries = [IO.File]::ReadAllText($registryPath) | ConvertFrom-Json }
 function Get-ItemProperty {
     param([string]$LiteralPath, [string]$ErrorAction)
-    if ($LiteralPath -ne 'HKCU:\Software\Valve\Steam\ActiveProcess') { return }
-    # Signed in only while the fake Steam runs; a closed Steam leaves a stale pid with no account.
-    if (Test-FakeSteamRunning) { return [pscustomobject]@{ pid = 4242; ActiveUser = 77 } }
-    return [pscustomobject]@{ pid = 4242; ActiveUser = 0 }
+    if ($LiteralPath -eq 'HKCU:\Software\Valve\Steam\ActiveProcess') {
+        # Signed in only while the fake Steam runs; a closed Steam leaves a stale pid with no account.
+        if (Test-FakeSteamRunning) { return [pscustomobject]@{ pid = 4242; ActiveUser = 77 } }
+        return [pscustomobject]@{ pid = 4242; ActiveUser = 0 }
+    }
+    if ($null -ne $registryEntries) {
+        $entry = $registryEntries.PSObject.Properties[$LiteralPath]
+        if ($null -ne $entry) { return $entry.Value }
+    }
 }
 function Start-Process {
     param([string]$FilePath, [string]$WorkingDirectory, [string[]]$ArgumentList)
+    if ($Mode -eq 'launchfail') { throw (New-Object ComponentModel.Win32Exception('Simulated launch failure')) }
     if ([IO.Path]::GetFileName($FilePath) -eq 'steam.exe') {
         $gameStarted = [IO.File]::Exists((Join-Path $StateRoot 'launch.json'))
         @{ FilePath = $FilePath; ArgumentList = $ArgumentList; GameStartedFirst = $gameStarted } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $StateRoot 'steam.json') -Encoding UTF8
@@ -127,11 +136,12 @@ foreach ($property in $values.PSObject.Properties) { $arguments[$property.Name] 
 exit $LASTEXITCODE
 '@
 
-function Invoke-Install([hashtable]$Arguments, [string[]]$InputLines = @(), [string]$Mode = '') {
+function Invoke-Install([hashtable]$Arguments, [string[]]$InputLines = @(), [string]$Mode = '', [hashtable]$Registry = @{}) {
     $state = Join-Path $testRoot ('invocation-' + [Guid]::NewGuid().ToString('N'))
     [IO.Directory]::CreateDirectory($state) | Out-Null
     $argumentsPath = Join-Path $state 'arguments.json'
     Write-Fixture $argumentsPath ($Arguments | ConvertTo-Json)
+    if ($Registry.Count -gt 0) { Write-Fixture (Join-Path $state 'registry.json') ($Registry | ConvertTo-Json -Depth 4) }
     $start = [Diagnostics.ProcessStartInfo]::new()
     $start.FileName = $powershell
     $start.Arguments = '-NoProfile -ExecutionPolicy Bypass -File "{0}" -Installer "{1}" -ArgumentsPath "{2}" -StateRoot "{3}"' -f $runner, $installer, $argumentsPath, $state
@@ -226,7 +236,8 @@ try {
     }
     Invoke-InstallerCase 'existing runtime stays intact, legacy paths removed, plugin overwritten and cache retained' {
         $game = New-Game (Join-Path $testRoot 'existing runtime')
-        foreach ($relative in @('BepInEx/core/BepInEx.Core.dll', 'dotnet/host/fxr/fixture.dll', 'winhttp.dll', 'doorstop_config.ini')) {
+        $existingRuntime = @('BepInEx/core/BepInEx.Core.dll', 'BepInEx/core/BepInEx.Unity.IL2CPP.dll', 'dotnet/coreclr.dll', 'dotnet/host/fxr/fixture.dll', 'winhttp.dll', 'doorstop_config.ini')
+        foreach ($relative in $existingRuntime) {
             Write-Fixture (Join-Path $game $relative) "existing:$relative"
         }
         $legacy = @(
@@ -244,7 +255,7 @@ try {
         Write-Fixture (Join-Path $game "$plugin/translation-pack/123.json.gz") 'cached pack'
         foreach ($staged in @('astralkorean_fonts.bundle.new', '.update.json', '.update.json.sig')) { Write-Fixture (Join-Path $game "$plugin/$staged") 'stale staging' }
         Assert-Success (Invoke-Install @{ PackageRoot = $package; GameRoot = $game; SteamRoot = $emptySteam.Root; Yes = $true; NoLaunch = $true })
-        foreach ($relative in @('BepInEx/core/BepInEx.Core.dll', 'dotnet/host/fxr/fixture.dll', 'winhttp.dll', 'doorstop_config.ini')) {
+        foreach ($relative in $existingRuntime) {
             Assert-Text (Join-Path $game $relative) "existing:$relative"
         }
         foreach ($relative in $legacy + @('BepInEx/plugins/AstralPartyKoreanPatch', 'BepInEx/AstralPartyKoreanPatch')) {
@@ -259,15 +270,17 @@ try {
         }
         Assert-OriginalGame $game
     }
-    foreach ($missing in @('BepInEx/core/BepInEx.Core.dll', 'winhttp.dll')) {
+    $requiredRuntime = @('BepInEx/core/BepInEx.Core.dll', 'BepInEx/core/BepInEx.Unity.IL2CPP.dll', 'dotnet/coreclr.dll', 'doorstop_config.ini', 'winhttp.dll')
+    foreach ($missing in $requiredRuntime) {
         Invoke-InstallerCase "partial runtime repaired when $missing is missing" {
-            $game = New-Game (Join-Path $testRoot ('partial-' + [Guid]::NewGuid().ToString('N')))
-            foreach ($relative in @('BepInEx/core/BepInEx.Core.dll', 'winhttp.dll')) {
+            $game = New-Game (Join-Path $testRoot ('p-' + [Guid]::NewGuid().ToString('N').Substring(0, 8)))
+            foreach ($relative in $requiredRuntime) {
                 if ($relative -ne $missing) { Write-Fixture (Join-Path $game $relative) 'partial runtime' }
             }
             Assert-Success (Invoke-Install @{ PackageRoot = $package; GameRoot = $game; SteamRoot = $emptySteam.Root; Yes = $true; NoLaunch = $true })
-            Assert-Text (Join-Path $game 'BepInEx/core/BepInEx.Core.dll') 'package:BepInEx/core/BepInEx.Core.dll'
-            Assert-Text (Join-Path $game 'winhttp.dll') 'package:winhttp.dll'
+            foreach ($relative in $requiredRuntime) {
+                Assert-Text (Join-Path $game $relative) "package:$relative"
+            }
         }
     }
     $configCases = @(
@@ -378,12 +391,206 @@ try {
         Assert-Success $result
         Assert-True (-not (Test-Path -LiteralPath (Join-Path $result.State 'launch.json'))) 'Declined launch still launched.'
     }
+    Invoke-InstallerCase 'missing drive or invalid path in Steam config is skipped without failing discovery or launch' {
+        $usedDrives = @([IO.DriveInfo]::GetDrives() | ForEach-Object { $_.Name.Substring(0, 1).ToUpperInvariant() })
+        $missingDrive = [char[]]('Z', 'Y', 'X', 'W', 'V', 'U', 'T', 'S', 'R', 'Q', 'P', 'O', 'N', 'M', 'L', 'K', 'J', 'I', 'H', 'G', 'F', 'E', 'D') |
+            Where-Object { $usedDrives -notcontains ([string]$_) } | Select-Object -First 1
+        Assert-True ($null -ne $missingDrive) 'Expected an unused drive letter for missing-drive regression checks.'
+        $steam = New-Steam 'miss'
+        $game = New-Game (Join-Path $steam.Library 'steamapps/common/Astral Party/8vJXnINT')
+        Write-Fixture (Join-Path $steam.Root 'steamapps/libraryfolders.vdf') @"
+"libraryfolders"
+{
+    "0" { "path" "$($steam.Root.Replace('\', '\\'))" }
+    "1" { "path" "${missingDrive}:\\SteamLibrary" }
+    "2" { "path" "C:\\bad|library" }
+    "3" { "path" "$($steam.Library.Replace('\', '\\'))" }
+}
+"@
+        Assert-Success (Invoke-Install @{ PackageRoot = $package; SteamRoot = $steam.Root; Yes = $true; NoLaunch = $true })
+        Assert-Text (Join-Path $game "$plugin/AstralPartyKoreanPlugin.dll") "package:$plugin/AstralPartyKoreanPlugin.dll"
+
+        # Stale HKCU SteamPath on a nonexistent drive falls through to a valid HKLM InstallPath.
+        $registrySteam = Join-Path $testRoot 'reg/Steam'
+        $registryGame = New-Game (Join-Path $registrySteam 'steamapps/common/Astral Party/8vJXnINT')
+        $result = Invoke-Install @{ PackageRoot = $package; Yes = $true; NoLaunch = $true } @() '' @{
+            'HKCU:\Software\Valve\Steam' = @{ SteamPath = "${missingDrive}:/Steam" }
+            'HKLM:\SOFTWARE\WOW6432Node\Valve\Steam' = @{ InstallPath = $registrySteam }
+        }
+        Assert-Success $result
+        Assert-Text (Join-Path $registryGame "$plugin/AstralPartyKoreanPlugin.dll") "package:$plugin/AstralPartyKoreanPlugin.dll"
+
+        # Missing-drive SteamRoot and invalid manual prompt entries never raise DriveNotFoundException or GetFullPath errors.
+        $missingSteam = "${missingDrive}:\Steam"
+        $result = Invoke-Install @{ PackageRoot = $package; SteamRoot = $missingSteam; Yes = $true; NoLaunch = $true }
+        Assert-True ($result.ExitCode -ne 0 -and $result.Output.Contains('Steam에서 게임을 찾지 못했습니다')) "Unexpected failure for missing-drive SteamRoot: $($result.Output)"
+
+        $prompted = New-Game (Join-Path $testRoot 'miss-p')
+        $result = Invoke-Install @{ PackageRoot = $package; SteamRoot = $missingSteam; NoLaunch = $true } @("${missingDrive}:\MissingGame", 'C:\bad|path', $prompted)
+        Assert-Success $result
+        Assert-Text (Join-Path $prompted "$plugin/astralkorean_fonts.bundle") "package:$plugin/astralkorean_fonts.bundle"
+
+        $launchGame = New-Game (Join-Path $testRoot 'miss-l')
+        $result = Invoke-Install @{ PackageRoot = $package; GameRoot = $launchGame; SteamRoot = $missingSteam; Yes = $true } @() 'nosteam'
+        Assert-Success $result
+        Assert-True ($result.Output.Contains('Steam을 찾지 못해')) "Missing-drive SteamRoot failed during launch check: $($result.Output)"
+    }
+    Invoke-InstallerCase 'install.bat detects missing install.ps1 and resolves PowerShell without PATH' {
+        $batchOnly = Join-Path $testRoot 'bat-zip'
+        [IO.Directory]::CreateDirectory($batchOnly) | Out-Null
+        Copy-Item -LiteralPath (Join-Path $repoRoot 'installer/install.bat') -Destination (Join-Path $batchOnly 'install.bat')
+        $psi = [Diagnostics.ProcessStartInfo]::new('cmd.exe', '/d /c ""' + (Join-Path $batchOnly 'install.bat') + '""')
+        $psi.UseShellExecute = $false
+        $psi.CreateNoWindow = $true
+        $psi.RedirectStandardInput = $true
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        $proc = [Diagnostics.Process]::Start($psi)
+        try {
+            $proc.StandardInput.WriteLine('')
+            $proc.StandardInput.Close()
+            $out = $proc.StandardOutput.ReadToEnd() + $proc.StandardError.ReadToEnd()
+            Assert-True ($proc.WaitForExit(15000)) 'install.bat timed out when install.ps1 was missing.'
+            Assert-True ($proc.ExitCode -eq 1 -and $out.Contains('install.ps1 was not found') -and -not $out.Contains('-File parameter')) "Unexpected missing-script batch output: $out"
+        } finally { $proc.Dispose() }
+
+        $noPath = Join-Path $testRoot 'bat-path (1)'
+        [IO.Directory]::CreateDirectory($noPath) | Out-Null
+        Copy-Item -LiteralPath (Join-Path $repoRoot 'installer/install.bat') -Destination (Join-Path $noPath 'install.bat')
+        Write-Fixture (Join-Path $noPath 'install.ps1') "Write-Output 'NO_PATH_OK'; exit 0`n"
+        $psi = [Diagnostics.ProcessStartInfo]::new('cmd.exe', '/d /c ""' + (Join-Path $noPath 'install.bat') + '""')
+        $psi.UseShellExecute = $false
+        $psi.CreateNoWindow = $true
+        $psi.Environment['PATH'] = ''
+        $psi.RedirectStandardInput = $true
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        $proc = [Diagnostics.Process]::Start($psi)
+        try {
+            $proc.StandardInput.WriteLine('')
+            $proc.StandardInput.Close()
+            $out = $proc.StandardOutput.ReadToEnd() + $proc.StandardError.ReadToEnd()
+            Assert-True ($proc.WaitForExit(15000)) 'install.bat timed out with empty PATH.'
+            Assert-True ($proc.ExitCode -eq 0 -and $out.Contains('NO_PATH_OK')) "install.bat failed when PATH was empty: $out"
+        } finally { $proc.Dispose() }
+    }
+    Invoke-InstallerCase 'incompatible BepInEx runtime (disabled doorstop, Mono target, x86 winhttp, old version) is repaired' {
+        $makeFull = {
+            param([string]$Name)
+            $g = New-Game (Join-Path $testRoot $Name)
+            foreach ($r in $requiredRuntime) { Write-Fixture (Join-Path $g $r) "existing:$r" }
+            return $g
+        }
+        # Disabled doorstop_config.ini
+        $g1 = & $makeFull 'bad-ds1'
+        Write-Fixture (Join-Path $g1 'doorstop_config.ini') "[General]`r`nenabled = false`r`ntarget_assembly = BepInEx\core\BepInEx.Unity.IL2CPP.dll`r`n"
+        Assert-Success (Invoke-Install @{ PackageRoot = $package; GameRoot = $g1; SteamRoot = $emptySteam.Root; Yes = $true; NoLaunch = $true })
+        Assert-Text (Join-Path $g1 'doorstop_config.ini') 'package:doorstop_config.ini'
+
+        # Mono doorstop target_assembly
+        $g2 = & $makeFull 'bad-ds2'
+        Write-Fixture (Join-Path $g2 'doorstop_config.ini') "[General]`r`nenabled = true`r`ntarget_assembly = BepInEx\core\BepInEx.Preloader.dll`r`n"
+        Assert-Success (Invoke-Install @{ PackageRoot = $package; GameRoot = $g2; SteamRoot = $emptySteam.Root; Yes = $true; NoLaunch = $true })
+        Assert-Text (Join-Path $g2 'doorstop_config.ini') 'package:doorstop_config.ini'
+
+        # 32-bit x86 PE winhttp.dll (MZ header + PE\0\0 + machine 0x014C)
+        $g3 = & $makeFull 'bad-x86'
+        $x86Pe = [byte[]]::new(0x50)
+        $x86Pe[0] = 0x4D; $x86Pe[1] = 0x5A; $x86Pe[0x3C] = 0x40
+        $x86Pe[0x40] = 0x50; $x86Pe[0x41] = 0x45; $x86Pe[0x44] = 0x4C; $x86Pe[0x45] = 0x01
+        [IO.File]::WriteAllBytes((Join-Path $g3 'winhttp.dll'), $x86Pe)
+        Assert-Success (Invoke-Install @{ PackageRoot = $package; GameRoot = $g3; SteamRoot = $emptySteam.Root; Yes = $true; NoLaunch = $true })
+        Assert-Text (Join-Path $g3 'winhttp.dll') 'package:winhttp.dll'
+
+        # Outdated BepInEx.Core.dll (6.0.0-be.787) replaced, while 6.0.0-be.788 is kept intact.
+        $gOld = & $makeFull 'bad-ver'
+        $gNew = & $makeFull 'ok-ver'
+        $oldDll = Join-Path $gOld 'BepInEx/core/BepInEx.Core.dll'
+        $newDll = Join-Path $gNew 'BepInEx/core/BepInEx.Core.dll'
+        Remove-Item -LiteralPath $oldDll, $newDll
+        & $powershell -NoProfile -Command "Add-Type -OutputAssembly '$oldDll' -OutputType Library -TypeDefinition '[assembly: System.Reflection.AssemblyVersion(""6.0.0.0"")] [assembly: System.Reflection.AssemblyInformationalVersion(""6.0.0-be.787+old"")] public class S1 {}'"
+        & $powershell -NoProfile -Command "Add-Type -OutputAssembly '$newDll' -OutputType Library -TypeDefinition '[assembly: System.Reflection.AssemblyVersion(""6.0.0.0"")] [assembly: System.Reflection.AssemblyInformationalVersion(""6.0.0-be.788+ok"")] public class S2 {}'"
+        Assert-Success (Invoke-Install @{ PackageRoot = $package; GameRoot = $gOld; SteamRoot = $emptySteam.Root; Yes = $true; NoLaunch = $true })
+        Assert-Text $oldDll 'package:BepInEx/core/BepInEx.Core.dll'
+        Assert-Success (Invoke-Install @{ PackageRoot = $package; GameRoot = $gNew; SteamRoot = $emptySteam.Root; Yes = $true; NoLaunch = $true })
+        Assert-True ([Diagnostics.FileVersionInfo]::GetVersionInfo($newDll).ProductVersion.StartsWith('6.0.0-be.788')) 'Compatible BepInEx 6.0.0-be.788 was overwritten.'
+    }
+    Invoke-InstallerCase 'overlong package or game path is rejected cleanly before writing files' {
+        $longGame = New-Game (Join-Path $testRoot ('g/' + ('a' * 80)))
+        $result = Invoke-Install @{ PackageRoot = $package; GameRoot = $longGame; SteamRoot = $emptySteam.Root; Yes = $true; NoLaunch = $true }
+        Assert-True ($result.ExitCode -ne 0 -and $result.Output.Contains('게임 폴더 경로가 너무 깁니다')) "Long GameRoot did not produce clear MAX_PATH message: $($result.Output)"
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $longGame 'BepInEx'))) 'Overlong GameRoot created BepInEx before failing.'
+
+        $longPkg = Join-Path $testRoot ('k/' + ('b' * 80))
+        [IO.Directory]::CreateDirectory($longPkg) | Out-Null
+        $okGame = New-Game (Join-Path $testRoot 'lp-ok')
+        $result = Invoke-Install @{ PackageRoot = $longPkg; GameRoot = $okGame; SteamRoot = $emptySteam.Root; Yes = $true; NoLaunch = $true }
+        Assert-True ($result.ExitCode -ne 0 -and $result.Output.Contains('압축을 푼 폴더 경로가 너무 깁니다')) "Long PackageRoot did not produce clear MAX_PATH message: $($result.Output)"
+    }
+    Invoke-InstallerCase 'read-only BepInEx.cfg updated and Mark of the Web cleared on copied payload' {
+        $motwPkg = New-Package 'motw-p'
+        $srcDll = Join-Path $motwPkg "$plugin/AstralPartyKoreanPlugin.dll"
+        Set-Content -LiteralPath $srcDll -Stream 'Zone.Identifier' -Value "[ZoneTransfer]`r`nZoneId=3"
+        $game = New-Game (Join-Path $testRoot 'ro-motw')
+        $cfg = Join-Path $game $cfgRelative
+        Write-Fixture $cfg "[Logging]`r`nUnityLogListening = true`r`n"
+        [IO.File]::SetAttributes($cfg, [IO.FileAttributes]::ReadOnly)
+        try {
+            Assert-Success (Invoke-Install @{ PackageRoot = $motwPkg; GameRoot = $game; SteamRoot = $emptySteam.Root; Yes = $true; NoLaunch = $true })
+            Assert-Text $cfg "[Logging]`r`nUnityLogListening = false`r`n$consoleCrLf"
+            $dstDll = Join-Path $game "$plugin/AstralPartyKoreanPlugin.dll"
+            $motw = Get-Item -LiteralPath $dstDll -Stream 'Zone.Identifier' -ErrorAction SilentlyContinue
+            Assert-True ($null -eq $motw) 'Zone.Identifier Mark of the Web was not stripped from copied plugin DLL.'
+        } finally {
+            if ([IO.File]::Exists($cfg)) { [IO.File]::SetAttributes($cfg, [IO.FileAttributes]::Normal) }
+        }
+    }
+    Invoke-InstallerCase 'launch error after completed install warns without reporting install failure' {
+        $game = New-Game (Join-Path $testRoot 'l-fail')
+        $result = Invoke-Install @{ PackageRoot = $package; GameRoot = $game; SteamRoot = $emptySteam.Root; Yes = $true } @() 'launchfail'
+        Assert-Success $result
+        Assert-True ($result.Output.Contains('설치는 완료되었지만') -and -not $result.Output.Contains('설치 실패')) "Launch failure misreported as install failure: $($result.Output)"
+        Assert-Text (Join-Path $game "$plugin/AstralPartyKoreanPlugin.dll") "package:$plugin/AstralPartyKoreanPlugin.dll"
+    }
+    Invoke-InstallerCase 'empty HKCU Steam folder falls through to HKLM and config/libraryfolders.vdf; .exe and single-quoted paths accepted' {
+        $emptyHkcu = Join-Path $testRoot 'hkcu-0'
+        [IO.Directory]::CreateDirectory($emptyHkcu) | Out-Null
+        $hklmSteam = Join-Path $testRoot 'hklm-s'
+        $hklmLib = Join-Path $testRoot 'hklm-l'
+        $game = New-Game (Join-Path $hklmLib 'steamapps/common/Astral Party/8vJXnINT')
+        Write-Fixture (Join-Path $hklmSteam 'steam.exe') 'steam client'
+        Write-Fixture (Join-Path $hklmSteam 'config/libraryfolders.vdf') @"
+"libraryfolders"
+{
+    "0" { "path" "$($hklmLib.Replace('\', '\\'))" }
+}
+"@
+        $result = Invoke-Install @{ PackageRoot = $package; Yes = $true } @() 'nosteam' @{
+            'HKCU:\Software\Valve\Steam' = @{ SteamPath = $emptyHkcu }
+            'HKLM:\SOFTWARE\Valve\Steam' = @{ InstallPath = $hklmSteam }
+        }
+        Assert-Success $result
+        Assert-Text (Join-Path $game "$plugin/AstralPartyKoreanPlugin.dll") "package:$plugin/AstralPartyKoreanPlugin.dll"
+        $client = [IO.File]::ReadAllText((Join-Path $result.State 'steam.json')) | ConvertFrom-Json
+        Assert-True ($client.FilePath -ceq (Join-Path $hklmSteam 'steam.exe')) 'Wait-SteamReady did not prefer the Steam root containing steam.exe.'
+
+        # Accept direct .exe path in -GameRoot and PowerShell drag-and-drop syntax in manual prompt.
+        $exeGame = New-Game (Join-Path $testRoot 'exe-in')
+        Assert-Success (Invoke-Install @{ PackageRoot = $package; GameRoot = (Join-Path $exeGame 'AstralParty_INT.exe'); SteamRoot = $emptySteam.Root; Yes = $true; NoLaunch = $true })
+        Assert-Text (Join-Path $exeGame "$plugin/AstralPartyKoreanPlugin.dll") "package:$plugin/AstralPartyKoreanPlugin.dll"
+
+        $quotedGame = New-Game (Join-Path $testRoot 'sq-in')
+        $dragInput = "& '" + (Join-Path $quotedGame 'AstralParty_INT.exe') + "'"
+        Assert-Success (Invoke-Install @{ PackageRoot = $package; SteamRoot = $emptySteam.Root; NoLaunch = $true } @($dragInput))
+        Assert-Text (Join-Path $quotedGame "$plugin/AstralPartyKoreanPlugin.dll") "package:$plugin/AstralPartyKoreanPlugin.dll"
+    }
     Invoke-InstallerCase 'incomplete payload rejected before game writes' {
         $broken = New-Package 'broken package'
         Remove-Item -LiteralPath (Join-Path $broken "$plugin/astralkorean_fonts.bundle")
         $game = New-Game (Join-Path $testRoot 'broken target')
         $result = Invoke-Install @{ PackageRoot = $broken; GameRoot = $game; SteamRoot = $emptySteam.Root; Yes = $true; NoLaunch = $true }
         Assert-True ($result.ExitCode -ne 0) 'Incomplete plugin payload was accepted.'
+        Assert-True ($result.Output.Contains('Windows Defender')) "Incomplete payload did not mention antivirus quarantine hint: $($result.Output)"
         Assert-True (-not (Test-Path -LiteralPath (Join-Path $game 'BepInEx'))) 'Incomplete payload modified the game.'
     }
     Write-Output "Installer checks passed: $passed"
